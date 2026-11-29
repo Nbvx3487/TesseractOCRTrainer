@@ -19,10 +19,12 @@ import os
 os.environ.setdefault("QT_OPENGL", "software")
 
 import difflib
+import math
 import json
 import random
 import shutil
 import re
+import statistics
 import subprocess
 import sys
 import threading
@@ -63,6 +65,10 @@ COMMON_FONTS = [
     "tahoma.ttf", "calibri.ttf", "consola.ttf", "segoeui.ttf",
 ]
 PAGES = ["Training", "Fonts", "Corpus", "Results", "Metrics", "Logs", "Settings"]
+ITERATION_NUMBER = re.compile(r"At iteration (\d+)/")
+TRANSITION_TEXT = "Transitioned to stage"
+FINISHED_TEXT = "Finished!"
+DEFAULT_STOP_GAP = 2  # iterations between the first stage change and the finish, if no past runs
 TRAIN_ERROR = re.compile(r"At iteration (\d+)/.*?BCER train=([\d.]+)%")
 INSTANCE_NAME = "TesseractFontTrainer"  # same name as the first window: one copy at a time
 DEFAULT_ITERATIONS = 400
@@ -301,6 +307,30 @@ def card(title=None, hint=None):
         label.setWordWrap(True)
         layout.addWidget(label)
     return frame, layout
+
+
+def median_stop_gap():
+    """Iterations Tesseract ran after its first stage change before it finished, from earlier
+    runs in the log folder. Runs that were stopped by hand are not counted."""
+    gaps = []
+    if LOG_DIR.exists():
+        for path in LOG_DIR.glob("*.log"):
+            last = None
+            transition = None
+            finished = None
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                match = ITERATION_NUMBER.search(line)
+                if match:
+                    last = int(match.group(1))
+                if TRANSITION_TEXT in line and transition is None and last is not None:
+                    transition = last
+                if FINISHED_TEXT in line and transition is not None and finished is None:
+                    finished = last
+            if transition is not None and finished is not None:
+                gaps.append(max(finished - transition, 0))
+    if not gaps:
+        return DEFAULT_STOP_GAP
+    return int(math.ceil(statistics.median(gaps)))
 
 
 def format_size(size):
@@ -635,16 +665,16 @@ class MainWindow(QMainWindow):
         for widget in (self.eta_total, self.eta_render, self.eta_prepare, self.eta_train):
             progress_layout.addWidget(widget)
         progress_layout.addSpacing(8)
-        self.current_label = QLabel("Current font: not started")
-        self.current_bar = make_bar()
-        self.overall_label = QLabel("All fonts: not started")
-        self.overall_bar = make_bar()
-        self.render_label = QLabel()
-        self.render_bar = make_bar()
-        self.render_label.hide()
-        self.render_bar.hide()
-        for widget in (self.current_label, self.current_bar, self.overall_label,
-                       self.overall_bar, self.render_label, self.render_bar):
+        self.step_label = QLabel("This step: not started")
+        self.step_bar = make_bar()
+        self.stage_label = QLabel("All steps: not started")
+        self.stage_bar = make_bar()
+        self.stop_label = QLabel("Stop estimate: available once training starts.")
+        self.stop_label.setWordWrap(True)
+        self.iter_label = QLabel("Iterations: not started")
+        self.iter_bar = make_bar()
+        for widget in (self.step_label, self.step_bar, self.stage_label, self.stage_bar,
+                       self.stop_label, self.iter_label, self.iter_bar):
             progress_layout.addWidget(widget)
         layout.addWidget(progress)
 
@@ -653,6 +683,12 @@ class MainWindow(QMainWindow):
         self.live_log.setReadOnly(True)
         self.live_log.setMinimumHeight(160)
         live_layout.addWidget(self.live_log)
+        log_buttons = QHBoxLayout()
+        log_buttons.addStretch(1)
+        scroll_bottom = QPushButton("Scroll to bottom")
+        scroll_bottom.clicked.connect(self.scroll_log_to_bottom)
+        log_buttons.addWidget(scroll_bottom)
+        live_layout.addLayout(log_buttons)
         layout.addWidget(live, 1)
         return page
 
@@ -1239,17 +1275,21 @@ class MainWindow(QMainWindow):
         self.model_dir = None
         self.open_model.setEnabled(False)
         self.model_label.setText("No model yet.")
-        for bar in (self.current_bar, self.overall_bar, self.render_bar):
+        for bar in (self.step_bar, self.stage_bar, self.iter_bar):
             self.reset_bar(bar)
-        self.render_label.hide()
-        self.render_bar.hide()
         self.stage_track = {}
         self.eta_total.setText("Starting...")
         self.eta_render.setText("")
         self.eta_prepare.setText("")
         self.eta_train.setText("")
-        self.set_label_text(self.current_label, "Current font: starting")
-        self.set_label_text(self.overall_label, "All fonts: starting")
+        self.set_label_text(self.step_label, "This step: starting")
+        self.set_label_text(self.stage_label, "All steps: starting")
+        self.iter_limit = self.iterations.value()
+        self.last_iteration = 0
+        self.transition_at = None
+        self.stopped_at = None
+        self.stop_gap = median_stop_gap()
+        self.update_iteration_bar()
 
         self.running = True
         self.clear_cache_button.setEnabled(False)
@@ -1315,6 +1355,55 @@ class MainWindow(QMainWindow):
     def on_line(self, text):
         if self.running:
             self.record(text)
+            self.track_iterations(text)
+
+    def track_iterations(self, text):
+        """Follow Tesseract's iteration lines to estimate where it will stop."""
+        match = ITERATION_NUMBER.search(text)
+        if match:
+            self.last_iteration = int(match.group(1))
+        if TRANSITION_TEXT in text and self.transition_at is None:
+            self.transition_at = self.last_iteration
+            self.record(f"Stop estimate: Tesseract will probably finish around iteration "
+                        f"{self.predicted_stop()}, {self.stop_gap} {'iteration' if self.stop_gap == 1 else 'iterations'} after its first "
+                        f"stage change at iteration {self.transition_at} (from earlier runs).")
+        if FINISHED_TEXT in text and self.stopped_at is None:
+            self.stopped_at = self.last_iteration
+            self.record(f"Tesseract finished at iteration {self.stopped_at}.")
+        self.update_iteration_bar()
+
+    def predicted_stop(self):
+        if self.stopped_at is not None:
+            return self.stopped_at
+        if self.transition_at is not None:
+            guess = self.transition_at + self.stop_gap
+            return min(max(guess, self.last_iteration + 1), self.iter_limit)
+        return self.iter_limit
+
+    def update_iteration_bar(self):
+        if self.stopped_at is not None:
+            self.animate_bar(self.iter_bar, 1.0)
+            self.set_label_text(self.iter_label,
+                                f"Iterations: finished at iteration {self.stopped_at}")
+            self.set_label_text(self.stop_label,
+                                f"Stop estimate: Tesseract stopped at iteration {self.stopped_at}.")
+            return
+        target = self.predicted_stop()
+        self.animate_bar(self.iter_bar, self.last_iteration / max(target, 1))
+        predicted = " (predicted stop)" if self.transition_at is not None else ""
+        self.set_label_text(self.iter_label,
+                            f"Iterations: {self.last_iteration} of {target}{predicted}")
+        if self.transition_at is None:
+            self.set_label_text(self.stop_label,
+                                "Stop estimate: not yet. Tesseract has not started to level off.")
+        else:
+            self.set_label_text(self.stop_label,
+                                f"Stop estimate: about iteration {target}. Tesseract levelled "
+                                f"off at iteration {self.transition_at}.")
+
+    def scroll_log_to_bottom(self):
+        bar = self.live_log.verticalScrollBar()
+        bar.setValue(bar.maximum())
 
     def heartbeat_tick(self):
         """Log a line when the trainer has been quiet for 15 seconds, so the log never looks frozen."""
@@ -1387,37 +1476,35 @@ class MainWindow(QMainWindow):
             return
         self.track_stage(info)
         self.update_eta()
-        if info["stage"] == "render":
-            count = max(info["count"], 1)
-            self.animate_bar(self.render_bar, info["current"] / count)
-            self.set_label_text(self.render_label,
-                                f"Rendering line {info['current']} of {info['count']} "
-                                f"in {info['label']}")
-            self.render_label.show()
-            self.render_bar.show()
-            return
-
-        self.render_label.hide()
-        self.render_bar.hide()
-        total = max(info["total"], 1)
         count = max(info["count"], 1)
-        if info["stage"] == "prepare":
-            step = f"Preparing lines {info['current']}/{info['count']}"
+        total = max(info["total"], 1)
+        prefix = "" if info["label"] == "all fonts" else f"{info['label']}: "
+        if info["stage"] == "render":
+            text = f"Rendering line {info['current']} of {info['count']} in {info['label']}"
+            fraction = info["current"] / count
+        elif info["stage"] == "prepare":
+            text = f"{prefix}preparing lines {info['current']} of {info['count']}"
+            fraction = info["current"] / count
         elif info["stage"] == "train":
-            step = f"Training, iteration {info['current']}/{info['count']}"
+            # Progress through the current stretch of iterations, up to the next check.
+            step_size = CHECK_EVERY if CHECK_EVERY > 0 else info["count"]
+            into = info["current"] - ((info["current"] - 1) // step_size) * step_size
+            text = f"Training, {into} of {step_size} iterations until the next check"
+            fraction = into / max(step_size, 1)
         else:
-            step = f"Checking held-out lines ({info['current']}/{info['count']})"
-        self.set_label_text(self.current_label, f"Current font {info['label']}: {step}")
-        self.set_label_text(self.overall_label,
-                            f"All fonts: {info['done']}/{info['total']} steps")
-        self.animate_bar(self.current_bar, info["current"] / count)
-        self.animate_bar(self.overall_bar, info["done"] / total)
+            text = f"{prefix}checking held-out lines ({info['current']} of {info['count']})"
+            fraction = info["current"] / count
+        self.set_label_text(self.step_label, f"This step: {text}")
+        self.animate_bar(self.step_bar, fraction)
+        self.set_label_text(self.stage_label,
+                            f"All steps: {info['done']} of {info['total']}")
+        self.animate_bar(self.stage_bar, info["done"] / total)
 
     def on_done(self, result):
         if not self.running:
             return
-        self.current_bar.setValue(BAR_STEPS)
-        self.overall_bar.setValue(BAR_STEPS)
+        for bar in (self.step_bar, self.stage_bar, self.iter_bar):
+            bar.setValue(BAR_STEPS)
         lines = ["", "Results (exact matches on held-out lines):"]
         self.results_table.setRowCount(0)
         for label, scores in result["scores"].items():
